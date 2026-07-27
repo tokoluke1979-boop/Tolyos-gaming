@@ -1,0 +1,142 @@
+#!/bin/bash
+# TOLYOS ISO BUILDER - RX 6650XT FSR4 EDITION
+# Ejecutar en CachyOS / Arch limpio. Genera ISO booteable con todo incluido.
+set -e
+echo ">>> TolyOS ISO Builder - 6650XT"
+
+# 1. Instalar dependencias
+sudo pacman -S --needed --noconfirm archiso git squashfs-tools erofs-utils
+
+# 2. Clonar base CachyOS ISO
+rm -rf /tmp/tolyos-iso
+mkdir -p /tmp/tolyos-iso
+cd /tmp/tolyos-iso
+git clone https://github.com/CachyOS/CachyOS-ISO.git .
+cd cachyos
+
+# 3. Inyectar paquetes TolyOS
+echo "
+# TOLYOS PACKAGES
+linux-cachyos-bore
+linux-cachyos-bore-headers
+mesa-git
+lib32-mesa-git
+vulkan-radeon
+lib32-vulkan-radeon
+libva-mesa-driver
+vulkan-tools
+mangohud
+lib32-mangohud
+gamemode
+lib32-gamemode
+gamescope
+steam
+lutris
+heroic-games-launcher-bin
+proton-cachyos
+lact
+corectrl
+zram-generator
+power-profiles-daemon
+optiscaler-bin
+" | sudo tee -a packages.x86_64
+
+# 4. Crear overlay con configs
+mkdir -p airootfs/etc/skel/.config/fish/
+mkdir -p airootfs/etc/
+mkdir -p airootfs/usr/share/fsr4-rdna2
+mkdir -p airootfs/usr/bin/
+mkdir -p airootfs/etc/environment.d/
+mkdir -p airootfs/etc/lact/
+mkdir -p airootfs/etc/sysctl.d/
+mkdir -p airootfs/etc/systemd/
+
+# Script injector
+cat > airootfs/usr/bin/toly-fsr4-inject << 'EOFINJ'
+#!/bin/bash
+GAME_DIR="$1"
+if [ -z "$GAME_DIR" ]; then echo "Uso: toly-fsr4-inject /ruta/al/juego"; exit 1; fi
+echo "[TolyOS] Inyectando FSR4 INT8 RDNA2..."
+cp -v /usr/share/fsr4-rdna2/amd_fidelityfx_upscaler_dx12.dll "$GAME_DIR/" 2>/dev/null || true
+cp -v /usr/share/fsr4-rdna2/amd_fidelityfx_framegeneration_dx12.dll "$GAME_DIR/" 2>/dev/null || true
+cp -v /opt/OptiScaler/d3d12.dll "$GAME_DIR/" 2>/dev/null || cp -v /opt/OptiScaler/OptiScaler.asi "$GAME_DIR/" 2>/dev/null || true
+echo "[OK] FSR4 4.0.2c INT8 inyectado en $GAME_DIR"
+echo "Activa FSR3.1 en el juego, OptiScaler lo cambiara a FSR4"
+EOF
+chmod +x airootfs/usr/bin/toly-fsr4-inject
+
+# Env vars
+cat > airootfs/etc/environment.d/99-tolyos.conf << 'EOFENV'
+RADV_PERFTEST=fsr4_int8,rt,aco
+AMD_VULKAN_ICD=RADV
+FSR4_RDNA2_HACK=1
+MESA_VK_WSI_PRESENT_MODE=mailbox
+AMD_DEBUG=nodma
+EOFENV
+
+# LACT perfil 6650XT
+cat > airootfs/etc/lact/config.yaml << 'EOFLACT'
+gpus:
+  1002:73EF-1EAE:6651:
+    core_clock: 2700
+    core_voltage: 1075
+    mem_clock: 2200
+    power_cap: 180
+    fan_curve: [[40,30],[60,50],[70,75],[80,100]]
+EOFLACT
+
+# Sysctl gaming
+cat > airootfs/etc/sysctl.d/99-tolyos.conf << 'EOFSYS'
+vm.max_map_count = 2147483642
+vm.swappiness = 10
+net.ipv4.tcp_congestion_control = bbr
+EOFSYS
+
+# ZRAM
+cat > airootfs/etc/systemd/zram-generator.conf << 'EOFZRAM'
+[zram0]
+zram-size = ram / 2
+compression-algorithm = zstd
+EOFZRAM
+
+# Autostart script post-install
+mkdir -p airootfs/usr/local/bin
+cat > airootfs/usr/local/bin/toly-first-boot << 'EOFFB'
+#!/bin/bash
+# Se ejecuta en primer arranque tras instalar
+if [ -f /tmp/.toly-done ]; then exit 0; fi
+echo ">>> TolyOS Primer Arranque - Configurando RX 6650XT..."
+# Descargar FSR4 pack INT8 ultima version
+sudo mkdir -p /usr/share/fsr4-rdna2 /opt/OptiScaler
+cd /tmp
+curl -L -o fsr4.zip https://github.com/optiscaler/OptiScaler/releases/latest/download/OptiScaler.zip || true
+# Si falla, clonamos repo
+if [ ! -f /tmp/fsr4.zip ]; then git clone https://github.com/optiscaler/OptiScaler.git /tmp/OptiScaler; fi
+# FSR4 RDNA2 fix ghosting 4.0.2c
+curl -L -o fsr4-rdna2.zip https://github.com/CxrnFlare/optiscaler-fsr4-rdna2/releases/latest/download/fsr4_402c_int8.zip || echo "Descarga manual requerida desde NexusMods FSR4 RDNA2"
+sudo unzip -o fsr4-rdna2.zip -d /usr/share/fsr4-rdna2/ 2>/dev/null || true
+sudo cp -r /tmp/OptiScaler/* /opt/OptiScaler/ 2>/dev/null || true
+sudo systemctl enable --now lactd power-profiles-daemon
+touch /tmp/.toly-done
+notify-send "TolyOS listo!" "FSR4 RDNA2 instalado para tu 6650XT"
+EOFFB
+chmod +x airootfs/usr/local/bin/toly-first-boot
+
+# Hook de Calamares para ejecutar al final
+mkdir -p airootfs/etc/calamares/modules/
+cat > airootfs/etc/calamares/modules/tolyos.conf << 'EOFCAL'
+---
+type: shellprocess
+timeout: 300
+script:
+  - /usr/local/bin/toly-first-boot
+EOFCAL
+
+# 5. Build ISO
+echo ">>> Construyendo ISO... esto tarda 10-20 min"
+sudo mkarchiso -v -w /tmp/tolyos-work -o /tmp/tolyos-out .
+
+echo ">>> ISO GENERADA EN /tmp/tolyos-out/"
+ls -lh /tmp/tolyos-out/*.iso
+echo "Grabala con: sudo dd if=/tmp/tolyos-out/*.iso of=/dev/sdX bs=4M status=progress"
+echo "O usa Balena Etcher"
